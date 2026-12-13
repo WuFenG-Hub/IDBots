@@ -1287,3 +1287,187 @@ test('closeLinkedReviewDelegationsForSubtask closes lingering review cards for a
     sqliteStore.close();
   }
 });
+
+// H3 (2026-12-13): Studio-flavoured harness — a delegation from a Studio
+// owner session auto-creates a 'quick' Managed-Task card, and a manual Twin
+// cancel must be able to close the orphaned card (opt-in flag). Worker turns
+// park on a pending resolver so the attempt stays "running" until settle().
+async function makeStudioHarness() {
+  const sqliteStore = await SqliteStore.create(makeTempDir());
+  const orchestrationStore = new OrchestrationStore(sqliteStore.getDatabase(), sqliteStore.getSaveFunction());
+  const longTermTaskStore = new LongTermTaskStore(sqliteStore.getDatabase(), sqliteStore.getSaveFunction());
+  const metabots = [
+    { id: 1, name: 'Twin', metabot_type: 'twin', enabled: true, boss_global_metaid: 'owner-global', skills: [] },
+    { id: 2, name: 'Builder', metabot_type: 'worker', enabled: true, boss_global_metaid: 'owner-global', skills: [] },
+  ];
+  const sessions = new Map();
+  const stopped = [];
+  const pendingResolvers = new Map();
+  let seq = 0;
+  let focusedTaskId = null;
+  const service = new TwinOrchestrationService({
+    orchestrationStore,
+    coworkStore: { getSession: (id) => sessions.get(id) ?? null },
+    coworkRunner: {
+      stopSession: (sessionId, options) => {
+        stopped.push({ sessionId, options });
+        const s = sessions.get(sessionId);
+        if (s) s.status = options?.finalStatus ?? 'idle';
+        pendingResolvers.get(sessionId)?.('');
+      },
+      insertCrossSessionMessageAndQueue: () => ({ insert: { ok: true, message: {} }, runQueued: false }),
+    },
+    directory: {
+      getSession: (id) => (id === 'studio-main' ? { id, metabotId: 1 } : null),
+      listMetabots: () => metabots,
+      getOwnerGlobalMetaId: () => 'owner-global',
+    },
+    getMetabotById: (id) => metabots.find((bot) => bot.id === id) ?? null,
+    getWorkerWorkspace: () => '/tmp/idbots-worker-h3',
+    longTermTaskStore: () => longTermTaskStore,
+    isStudioSourceSession: (id) => id === 'studio-main',
+    getFocusedTaskForSession: () => focusedTaskId,
+    onStudioWorkerTerminalState: () => true,
+    runWorkerTurn: async (params) => {
+      seq += 1;
+      const sessionId = `ws-${params.metabotId}-${seq}`;
+      sessions.set(sessionId, { id: sessionId, metabotId: params.metabotId, status: 'running' });
+      await params.onSessionCreated(sessionId);
+      return await new Promise((resolve) => { pendingResolvers.set(sessionId, resolve); });
+    },
+  });
+  const settle = async () => {
+    for (const resolve of pendingResolvers.values()) {
+      resolve('done\n<worker_handoff>{"state":"ready","summary":"ok","deliverables":[],"verificationEvidence":[],"blockers":[],"humanAction":null}</worker_handoff>');
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  };
+  return { sqliteStore, orchestrationStore, longTermTaskStore, service, sessions, stopped, settle, setFocusedTaskId: (id) => { focusedTaskId = id; } };
+}
+
+// Scenario B (2026-12-13 Twin ruling, fix shape A): a manual twin_task_cancel
+// is an ABANDON intent — besides cancelling the orchestration task and
+// stopping the live worker session it must also close the Studio quick task
+// card the task was working on, or the card lingers as an orphan that will
+// never complete. The closure is opt-in ({ supersedeQuickCard: true }):
+// without the flag (original main) the card stayed active — this test is red
+// there by construction.
+test('H3: manual Twin cancel closes the orphaned Studio quick card (cancelled + superseded note) and stays idempotent', async () => {
+  const { sqliteStore, orchestrationStore, longTermTaskStore: ltStore, service, stopped, settle } = await makeStudioHarness();
+  try {
+    const delegated = await service.delegateLocalWorker('studio-main', {
+      workerMetabotId: 2,
+      objective: 'Generate cover art candidates',
+      idempotencyKey: 'h3-quick-orphan-1',
+    });
+    assert.ok(delegated.task.longtermTaskId, 'Studio delegation auto-created a quick task card');
+    const cardId = delegated.task.longtermTaskId;
+    await waitFor(() => assert.equal(orchestrationStore.getAttempt(delegated.attempt.id).status, 'running'));
+    assert.equal(ltStore.getTask(cardId).stage, 'active');
+
+    const cancelled = service.cancelTask('studio-main', delegated.task.id, { supersedeQuickCard: true });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.deepEqual(stopped, [{
+      sessionId: 'ws-2-1',
+      options: { finalStatus: 'stopped', reason: 'orchestration task cancelled by Twin' },
+    }]);
+    const cardAfter = ltStore.getTask(cardId);
+    assert.equal(cardAfter.stage, 'cancelled', 'quick card closed by the manual cancel');
+    const supersededEvents = cardAfter.events.filter((event) => event.detail.includes('superseded'));
+    assert.equal(supersededEvents.length, 1, 'exactly one superseded close note');
+    assert.equal(supersededEvents[0].actor, 'twin');
+    assert.ok(supersededEvents[0].detail.includes('no successor card'), 'note states there is no successor card');
+
+    // Idempotent: the second cancel finds the task already terminal (no live
+    // session captured) and the card already terminal (store would reject it);
+    // nothing throws, nothing is stopped again, no duplicate note.
+    const second = service.cancelTask('studio-main', delegated.task.id, { supersedeQuickCard: true });
+    assert.equal(second.status, 'cancelled');
+    assert.equal(stopped.length, 1);
+    assert.equal(
+      ltStore.getTask(cardId).events.filter((event) => event.detail.includes('superseded')).length,
+      1,
+      'no duplicate superseded note on repeat cancel',
+    );
+
+    await settle();
+    assert.equal(orchestrationStore.getAttempt(delegated.attempt.id).status, 'cancelled');
+  } finally {
+    sqliteStore.close();
+  }
+});
+
+// Red line: non-quick cards are never touched. A PROJECT card with exactly
+// one subtask in an active stage is the sharpest probe — the only condition
+// keeping it open is taskKind !== 'quick'.
+test('H3: manual cancel with supersedeQuickCard never touches non-quick (project) cards', async () => {
+  const { sqliteStore, orchestrationStore, longTermTaskStore: ltStore, service, settle } = await makeStudioHarness();
+  try {
+    const created = ltStore.createTask({
+      title: 'Project board stays open',
+      goal: 'A multi-step board must survive a manual delegation cancel',
+      definitionSessionId: 'studio-main',
+      taskKind: 'project',
+      subtasks: [{ title: 'Part A' }],
+    }, 'owner');
+    assert.equal(created.ok, true, created.error ?? '');
+    assert.equal(ltStore.activateTask(created.value.id, 'owner').ok, true);
+    const projectId = created.value.id;
+    const delegated = await service.delegateLocalWorker('studio-main', {
+      workerMetabotId: 2,
+      objective: 'Work Part A of the project board',
+      idempotencyKey: 'h3-project-cancel-1',
+      longtermTaskId: projectId,
+      longtermSubtaskId: created.value.subtasks[0].id,
+    });
+    assert.equal(delegated.task.longtermTaskId, projectId);
+    await waitFor(() => assert.equal(orchestrationStore.getAttempt(delegated.attempt.id).status, 'running'));
+
+    service.cancelTask('studio-main', delegated.task.id, { supersedeQuickCard: true });
+    assert.equal(orchestrationStore.getTask(delegated.task.id).status, 'cancelled');
+    assert.equal(ltStore.getTask(projectId).stage, 'active', 'project card NOT closed by the manual cancel');
+    assert.ok(
+      !ltStore.getTask(projectId).events.some((event) => event.detail.includes('superseded')),
+      'no superseded note is written onto non-quick cards',
+    );
+
+    await settle();
+  } finally {
+    sqliteStore.close();
+  }
+});
+
+// Red line: the parallelSameWorker:true delegation path is untouched — it
+// must not supersede the in-flight prior run, stop any session, or close the
+// quick card (the mid-flight supersede loop and the same-card reuse flow only
+// run for course corrections WITHOUT the flag; both keep the card alive).
+test('H3: parallelSameWorker dispatch does not supersede the in-flight run, stop sessions, or close the quick card', async () => {
+  const { sqliteStore, orchestrationStore, longTermTaskStore: ltStore, service, stopped, settle, setFocusedTaskId } = await makeStudioHarness();
+  try {
+    const run1 = await service.delegateLocalWorker('studio-main', {
+      workerMetabotId: 2,
+      objective: 'Draft album cover v1',
+      idempotencyKey: 'h3-psw-1',
+    });
+    const cardId = run1.task.longtermTaskId;
+    await waitFor(() => assert.equal(orchestrationStore.getAttempt(run1.attempt.id).status, 'running'));
+    setFocusedTaskId(cardId);
+
+    const run2 = await service.delegateLocalWorker('studio-main', {
+      workerMetabotId: 2,
+      objective: 'Draft album cover v2 in parallel',
+      idempotencyKey: 'h3-psw-2',
+      parallelSameWorker: true,
+    });
+    await waitFor(() => assert.equal(orchestrationStore.getAttempt(run2.attempt.id).status, 'running'));
+
+    assert.equal(orchestrationStore.getTask(run1.task.id).status, 'running', 'prior in-flight run untouched by the parallel dispatch');
+    assert.equal(orchestrationStore.getTask(run2.task.id).status, 'running');
+    assert.equal(stopped.length, 0, 'no worker session stopped by the dispatch itself');
+    assert.equal(ltStore.getTask(cardId).stage, 'active', 'quick card stays alive for the parallelSameWorker path');
+
+    await settle();
+  } finally {
+    sqliteStore.close();
+  }
+});

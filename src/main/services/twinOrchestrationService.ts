@@ -1536,7 +1536,7 @@ export class TwinOrchestrationService {
     return closedCount;
   }
 
-  cancelTask(sourceSessionId: string, taskId: string): OrchestrationTask {
+  cancelTask(sourceSessionId: string, taskId: string, options?: { supersedeQuickCard?: boolean }): OrchestrationTask {
     const status = this.getTaskStatus(sourceSessionId, taskId);
     // Capture the live worker sessions BEFORE the cascade flips their attempt
     // records to 'cancelled' — after the store write they are no longer
@@ -1579,7 +1579,57 @@ export class TwinOrchestrationService {
         );
       }
     }
+    // Manual Twin cancel (twin_task_cancel) carries "abandon intent" for the
+    // whole delegation, so the Studio quick task card this orchestration task
+    // was working on must be closed too — otherwise it lingers as an orphan
+    // card that will never complete. The closure is OPT-IN
+    // ({ supersedeQuickCard: true }): only the twin_task_cancel wiring passes
+    // it. The mid-flight supersede loop calls this method WITHOUT the flag —
+    // it must keep the card alive because the re-dispatch reuses that same
+    // card, and closing it there would break the reuse flow.
+    if (options?.supersedeQuickCard === true && status.task.longtermTaskId) {
+      this.closeSupersededQuickCard(status.task.longtermTaskId, status.task.id);
+    }
     return cancelled;
+  }
+
+  /**
+   * Close the quick Managed-Task card left orphaned by a manual task cancel.
+   * Hit condition (2026-12-13 Twin ruling): taskKind === 'quick', stage in
+   * {defining, active}, exactly one subtask, and that subtask not accepted.
+   * The store rejects already-terminal cards (done/cancelled), so repeat
+   * cancels stay idempotent: a second call finds the card terminal and the
+   * closure is skipped. Non-quick cards (project boards) are never touched —
+   * they carry their own multi-subtask lifecycle.
+   */
+  private closeSupersededQuickCard(longtermTaskId: string, orchestrationTaskId: string): void {
+    const ltStore = this.deps.longTermTaskStore?.();
+    if (!ltStore) return;
+    try {
+      const detail = ltStore.getTask(longtermTaskId);
+      if (!detail || detail.taskKind !== 'quick' || detail.subtasks.length !== 1) return;
+      if (detail.stage !== 'defining' && detail.stage !== 'active') return;
+      if (detail.subtasks[0].status === 'accepted') return;
+      const closed = ltStore.cancelTask(
+        longtermTaskId,
+        'twin',
+        `superseded: quick card closed by manual task cancel (orchestration task ${orchestrationTaskId}; no successor card)`,
+      );
+      if (closed.ok) {
+        console.log(
+          `[TwinOrchestration] Closed superseded quick card ${longtermTaskId} (manual cancel of task ${orchestrationTaskId})`,
+        );
+      } else {
+        console.warn(
+          `[TwinOrchestration] Could not close quick card ${longtermTaskId}: ${closed.code ?? ''} ${closed.error ?? ''}`.trim(),
+        );
+      }
+    } catch (error) {
+      console.warn(
+        `[TwinOrchestration] Failed to close superseded quick card ${longtermTaskId}: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   async reassignLocalWorker(sourceSessionId: string, input: {
