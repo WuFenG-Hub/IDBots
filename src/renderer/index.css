@@ -1,3 +1,4 @@
+@import './features/botBrowser/botWorksPane.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

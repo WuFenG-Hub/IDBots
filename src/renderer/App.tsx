@@ -37,6 +37,7 @@ import { themeService } from './services/theme';
 import { coworkService } from './services/cowork';
 import { browserCoworkService } from './services/browserCowork';
 import { sessionTabBinding } from './services/sessionTabBinding';
+import { routeWorkbenchCommand } from './features/botBrowser/workbenchTabRouter';
 import { store } from './store';
 import { agentGameService } from './services/agentGame';
 import { enqueuePendingConsent, dequeuePendingConsent } from './store/slices/agentGameSlice';
@@ -1343,6 +1344,7 @@ const App: React.FC = () => {
   useEffect(() => {
     return window.electron.botBrowser.onTabCommand(({ requestId, command }) => {
       const execute = async () => {
+        if ('workbench' in command && command.workbench !== undefined) return routeWorkbenchCommand(command);
         if (command.sessionId) {
           if (command.background !== true) await botBrowserShell.openBrowserHome();
           return sessionTabBinding.controlSessionTab(
