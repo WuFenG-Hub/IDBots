@@ -1943,6 +1943,11 @@ interface IElectronAPI {
       callback: (request: { requestId: string; granularity: 'coarse' | 'precise'; reason?: string }) => void,
     ) => () => void;
   };
+  activityCenter?: {
+    snapshot: () => Promise<import('./activityCenter').ActivityResult<import('./activityCenter').ActivitySnapshot>>;
+    count: () => Promise<import('./activityCenter').ActivityResult<number> & { processing?: number; reminders?: number }>;
+    log: (sessionId: string) => Promise<import('./activityCenter').ActivityResult<import('./activityCenter').ActivityLog[]>>;
+  };
   notification: {
     list: (options?: AgentNotificationListOptions) => Promise<{ success: boolean; items?: AgentNotification[]; nextCursor?: AgentNotificationCursor | null; error?: string }>;
     get: (eventId: string) => Promise<{ success: boolean; item?: AgentNotification; error?: string }>;
@@ -2139,13 +2144,13 @@ interface IElectronAPI {
     update: (input: LongTermTaskUpdateInput) => Promise<LongTermResult<LongTermTaskDetail>>;
     setStage: (input: { taskId: string; action: 'pause' | 'resume' | 'cancel'; note?: string }) => Promise<LongTermResult<LongTermTaskDetail | null>>;
     /** Goal-level closure: remaining open sub-projects are skipped, task lands in 'done'. */
-    complete: (input: { taskId: string; note?: string; evidence?: LongTermEvidence[] }) => Promise<LongTermResult<LongTermTaskDetail>>;
-    subtaskSkip: (input: { subtaskId: string; reason?: string }) => Promise<LongTermResult<LongTermSubtask>>;
+    complete: (input: { expectedVersion?: string; taskId: string; note?: string; evidence?: LongTermEvidence[] }) => Promise<LongTermResult<LongTermTaskDetail>>;
+    subtaskSkip: (input: { expectedVersion?: string; subtaskId: string; reason?: string }) => Promise<LongTermResult<LongTermSubtask>>;
     subtaskAdd: (input: { taskId: string } & LongTermSubtaskDraft) => Promise<LongTermResult<LongTermSubtask>>;
     subtaskUpdate: (input: LongTermSubtaskUpdateInput) => Promise<LongTermResult<LongTermSubtask>>;
     begin: (input: { subtaskId: string; channel?: LongTermSubtask['preferredChannel'] }) => Promise<LongTermResult<LongTermSubtask>>;
-    accept: (input: { subtaskId: string; note?: string }) => Promise<LongTermResult<LongTermSubtask>>;
-    reject: (input: { subtaskId: string; feedback: string }) => Promise<LongTermResult<LongTermSubtask>>;
+    accept: (input: { expectedVersion?: string; subtaskId: string; note?: string }) => Promise<LongTermResult<LongTermSubtask>>;
+    reject: (input: { expectedVersion?: string; subtaskId: string; feedback: string }) => Promise<LongTermResult<LongTermSubtask>>;
     unblock: (input: { subtaskId: string; note?: string }) => Promise<LongTermResult<LongTermSubtask>>;
     note: (input: { taskId: string; subtaskId?: string; text: string }) => Promise<LongTermResult<null>>;
     /** Session-side origin chip: the owning task/sub-project, null = independent session. */

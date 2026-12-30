@@ -91,6 +91,7 @@ interface SchedulerDeps {
   emitSessionMessage?: (sessionId: string, message: CoworkMessage) => void;
   /** Owner's UI language ('zh' | 'en') for the copy the scheduler writes into sessions. */
   getAppLanguage?: () => string;
+  desktopCenter?: boolean;
   onRunTerminal?: (task: ScheduledTask, run: ScheduledTaskRun) => void;
   /** How long a fire waits for its busy standing conversation; tests shrink it. */
   seriesSessionBusyWaitMs?: number;
@@ -332,6 +333,7 @@ export class Scheduler {
   private emitSessionMessage: ((sessionId: string, message: CoworkMessage) => void) | null;
   private getAppLanguage: (() => string) | null;
   private onRunTerminal: ((task: ScheduledTask, run: ScheduledTaskRun) => void) | null;
+  private readonly desktopCenter: boolean;
   private readonly practiceRunWatchdogMs: number | null;
   private readonly getPracticeRunWatchdogConfig: (() => unknown) | null;
   private readonly seriesSessionBusyWaitMs: number;
@@ -387,6 +389,7 @@ export class Scheduler {
     this.emitSessionMessage = deps.emitSessionMessage ?? null;
     this.getAppLanguage = deps.getAppLanguage ?? null;
     this.onRunTerminal = deps.onRunTerminal ?? null;
+    this.desktopCenter = deps.desktopCenter === true;
     // An injected budget is an explicit override; absent, the per-category
     // resolution runs at fire time (shipped tier → store/config value).
     this.practiceRunWatchdogMs = deps.practiceRunWatchdogMs ?? null;
@@ -695,7 +698,10 @@ export class Scheduler {
     let error: string | null = null;
 
     try {
-      sessionId = await this.startCoworkSession(task, executionGeneration, abortController.signal);
+      sessionId = await this.startCoworkSession(task, executionGeneration, abortController.signal, (id) => {
+        // Link the dedicated turn before it emits its first message.
+        this.store.bindRunSession?.(run.id, task.id, id);
+      });
       success = true;
     } catch (err: unknown) {
       if (!(err instanceof SchedulerStoppedError)) {
@@ -899,7 +905,8 @@ export class Scheduler {
   private async startCoworkSession(
     task: ScheduledTask,
     executionGeneration: number,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    onScheduledTurn: (sessionId: string) => void,
   ): Promise<string> {
     this.assertExecutionCurrent(executionGeneration);
 
@@ -956,6 +963,7 @@ export class Scheduler {
         const elsewhereRun = lastRunSessionId && lastRunSessionId !== seat.sessionId
           ? { excerpt: this.readLatestAssistantExcerpt(lastRunSessionId)?.excerpt ?? '' }
           : undefined;
+        onScheduledTurn(seat.sessionId);
         return this.runScheduledTurn(
           task,
           seat.sessionId,
@@ -1008,6 +1016,7 @@ export class Scheduler {
     );
     const sessionId = session.id;
     this.coworkStore.setSessionAutoOrigin(sessionId, 'schedule');
+    onScheduledTurn(sessionId);
 
     let continuityNote = '';
     if (seat.kind === 'new' || seat.kind === 'rotate') {
@@ -1362,6 +1371,14 @@ export class Scheduler {
     if (!originSessionId) return;
     if (task.schedule.type !== 'at' && success) return;
     if (sessionId && sessionId === originSessionId) return;
+    // The hidden surf is a source log. Inserting a result would launch
+    // another turn there, outside its original unattended session policy.
+    // onRunTerminal still receives success and failure, including owner asks.
+    if (this.desktopCenter && task.origin === 'agent' && task.originContext === 'surf' && task.metabotId) {
+      const source = this.coworkStore.getSessionWithoutMessages(originSessionId);
+      if (source?.hiddenFromSessionList && source.autoOrigin === 'orchestration'
+          && source.metabotId === task.metabotId) return;
+    }
     // A flapping recurring task otherwise burns one owner LLM turn per failed
     // fire: rate-limit its failure reports to one per cooldown window.
     // One-shot ('at') tasks keep reporting immediately — the owner must learn

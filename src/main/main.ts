@@ -701,6 +701,9 @@ import { TwinOrchestrationService } from './services/twinOrchestrationService';
 import { GroupTaskOrchestrationBridge } from './services/groupTaskOrchestrationBridge';
 import { deriveOrchestrationAttention } from './services/orchestrationProgress';
 import { CrossSessionDeliveryStore } from './crossSessionDeliveryStore';
+import { activityDecisionCount, unreadReminderCount, activityTranscript, readActivity } from './services/activityCenter';
+import { readScheduledReply } from './services/scheduleContext';
+import { decisionReplyState } from './services/studioDecisionReply';
 import { annotateTaskBlockage } from './services/taskBlockage';
 import * as taskDecisionLinks from './services/taskDecisionLinks';
 import { LongTermTaskStore } from './longTermTaskStore';
@@ -7207,7 +7210,7 @@ const startStartupNightlyServices = (): void => {
     },
     onDreamTerminal: (event) => {
       try {
-        getProactiveWorldPerceptionService().observeDreamTerminal(event);
+        getProactiveWorldPerceptionService().observeDreamTerminal({ ...event, desktopCenter: !isServerMode() });
       } catch (err) {
         console.warn('[DreamService] world-perception observe failed:', err);
       }
@@ -13392,6 +13395,10 @@ const getLongTermTaskStore = () => {
   if (!longTermTaskStore) {
     const sqliteStore = getStore();
     longTermTaskStore = new LongTermTaskStore(sqliteStore.getDatabase(), sqliteStore.getSaveFunction(), {
+      studioWorkspace: sid => {
+        const session = getCoworkStore().getSessionWithoutMessages(sid);
+        return session?.sessionType === 'browser' && session.assistantMode ? session.cwd : undefined;
+      },
       // Participant chips on cards/detail: ids → display rows from the metabot directory.
       resolveParticipants: (ids) =>
         ids.map((id) => {
@@ -15444,6 +15451,7 @@ const getSurfService = (): SurfService => {
           try {
             const surfRun = getMetawebSurfStore().getRun(payload.runId);
             getProactiveWorldPerceptionService().observeSurfRun({
+              desktopCenter: !isServerMode(),
               runId: payload.runId,
               metabotId: payload.metabotId,
               metabotName: getMetabotStore().getMetabotById(payload.metabotId)?.name ?? null,
@@ -15528,6 +15536,7 @@ const getSurfService = (): SurfService => {
             onSessionCreated: (sessionId) => {
               activeSurfSessionByMetabot.set(context.metabotId, sessionId);
               coworkStore.setSessionHiddenFromList(sessionId, true);
+              getMetawebSurfStore().bindRunSession(context.runId, context.metabotId, sessionId);
             },
           });
           const report = parseSurfRunReport(replyText);
@@ -16549,6 +16558,7 @@ const getServiceOrderSummaryForSession = (
 const getScheduler = () => {
   if (!scheduler) {
     scheduler = new Scheduler({
+      desktopCenter: !isServerMode(),
       scheduledTaskStore: getScheduledTaskStore(),
       coworkStore: getCoworkStore(),
       getCoworkRunner,
@@ -16585,9 +16595,12 @@ const getScheduler = () => {
         getNotificationService().recordScheduledRun({ task, run, language: getPersistedAppLanguage() });
         try {
           const freshTask = getScheduledTaskStore().getTask(task.id) ?? task;
+          const desktopCenter = !isServerMode();
           getProactiveWorldPerceptionService().observeScheduledRun({
             task: freshTask,
             run,
+            desktopCenter,
+            finalAssistantText: desktopCenter ? readScheduledReply(getStore().getDatabase(),run) : undefined,
           });
         } catch (schedPerceptionErr) {
           console.warn('[Scheduler] world-perception observe failed:', schedPerceptionErr);
@@ -21172,6 +21185,7 @@ if (!gotTheLock) {
     try {
       const board = getLongTermTaskStore().listBoard();
       annotateTaskBlockage(getStore().getDatabase(), board.cards);
+      taskDecisionLinks.annotateTaskDecisions(getStore().getDatabase(), board.cards);
       return { success: true, board };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to read the long-term task board' };
@@ -21234,9 +21248,10 @@ if (!gotTheLock) {
 
   registerIpcHandler('longtermTask:get', async (_event, input: { taskId: string }) => {
     try {
-      const detail = getLongTermTaskStore().getTask(input?.taskId);
+      const detail = getLongTermTaskStore().getTaskForDecision(input?.taskId);
       if (!detail) return { success: false, error: 'Task not found' };
       annotateTaskBlockage(getStore().getDatabase(), [detail]);
+      taskDecisionLinks.annotateTaskDecisions(getStore().getDatabase(), [detail]);
       return { success: true, detail };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to read the task' };
@@ -21276,11 +21291,26 @@ if (!gotTheLock) {
   // lands in 'done', and the heartbeat stops driving it. Owner channel only —
   // the Twin reaches the same store method through the longterm_task_complete
   // agent tool (with the delegate-switch gate).
+  // The remote bridge has no desktop decision version. Keep its existing task APIs.
+  // A stale drawer must not turn a product decision into an acceptance.
+  // The Studio ruling transaction validates and updates both ledgers.
+  const decisionRequired = () => ({
+    ok: false, code: 'VALIDATION', error: getPersistedAppLanguage() === 'zh'
+      ? '请先在通知中心查看待决定事项，回到 Studio 回复 Twin。'
+      : 'Open the pending decision in Notifications and reply to Twin in Studio first.',
+  });
   registerIpcHandler('longtermTask:complete', async (_event, input: {
-    taskId: string; note?: string; evidence?: Array<{ kind: string; uri: string; note?: string }>;
+    taskId: string; expectedVersion: string; note?: string; evidence?: Array<{ kind: string; uri: string; note?: string }>;
   }) => {
     try {
-      const result = getLongTermTaskStore().completeTask(input?.taskId, 'owner', { note: input?.note, evidence: input?.evidence });
+      const task = getLongTermTaskStore().getTask(input?.taskId);
+      if (task) {
+        taskDecisionLinks.annotateTaskDecisions(getStore().getDatabase(), [task]);
+        if (task.studioDecisions?.length) return decisionRequired();
+      }
+      const result = _event.sender === null && !input?.expectedVersion
+        ? getLongTermTaskStore().completeTask(input?.taskId, 'owner', { note: input?.note, evidence: input?.evidence })
+        : getLongTermTaskStore().applyOwnerDecision({ ...input, kind: 'complete' });
       if (result.ok) {
         broadcastLongTermTaskUpdate([input.taskId], 'stage_completed');
         try {
@@ -21295,10 +21325,13 @@ if (!gotTheLock) {
     }
   });
 
-  registerIpcHandler('longtermTask:subtaskSkip', async (_event, input: { subtaskId: string; reason?: string }) => {
+  registerIpcHandler('longtermTask:subtaskSkip', async (_event, input: { subtaskId: string; expectedVersion: string; reason?: string }) => {
     try {
       const store = getLongTermTaskStore();
-      const result = store.skipSubtask(input?.subtaskId, 'owner', input?.reason ?? '');
+      if (taskDecisionLinks.hasOpenTaskDecision(getStore().getDatabase(), input?.subtaskId)) return decisionRequired();
+      const result = _event.sender === null && !input?.expectedVersion
+        ? store.skipSubtask(input?.subtaskId, 'owner', input?.reason ?? '')
+        : store.applyOwnerDecision({ ...input, kind: 'skip' });
       if (result.ok) {
         const taskId = result.value?.taskId ?? '';
         broadcastLongTermTaskUpdate([taskId], 'subtask_skipped');
@@ -21348,10 +21381,13 @@ if (!gotTheLock) {
     }
   });
 
-  registerIpcHandler('longtermTask:accept', async (_event, input: { subtaskId: string; note?: string }) => {
+  registerIpcHandler('longtermTask:accept', async (_event, input: { subtaskId: string; expectedVersion: string; note?: string }) => {
     try {
       const store = getLongTermTaskStore();
-      const result = store.acceptSubtask(input?.subtaskId, 'owner', input?.note ?? '');
+      if (taskDecisionLinks.hasOpenTaskDecision(getStore().getDatabase(), input?.subtaskId)) return decisionRequired();
+      const result = _event.sender === null && !input?.expectedVersion
+        ? store.acceptSubtask(input?.subtaskId, 'owner', input?.note ?? '')
+        : store.applyOwnerDecision({ ...input, kind: 'accept' });
       if (result.ok) {
         const taskId = result.value?.taskId ?? '';
         broadcastLongTermTaskUpdate([taskId], 'subtask_accepted');
@@ -21376,10 +21412,13 @@ if (!gotTheLock) {
     }
   });
 
-  registerIpcHandler('longtermTask:reject', async (_event, input: { subtaskId: string; feedback: string }) => {
+  registerIpcHandler('longtermTask:reject', async (_event, input: { subtaskId: string; expectedVersion: string; feedback: string }) => {
     try {
       const store = getLongTermTaskStore();
-      const result = store.rejectSubtask(input?.subtaskId, 'owner', input?.feedback ?? '');
+      if (taskDecisionLinks.hasOpenTaskDecision(getStore().getDatabase(), input?.subtaskId)) return decisionRequired();
+      const result = _event.sender === null && !input?.expectedVersion
+        ? store.rejectSubtask(input?.subtaskId, 'owner', input?.feedback ?? '')
+        : store.applyOwnerDecision({ ...input, kind: 'reject' });
       if (result.ok) broadcastLongTermTaskUpdate([result.value?.taskId ?? ''], 'subtask_rejected');
       return result;
     } catch (error) {
@@ -21390,6 +21429,7 @@ if (!gotTheLock) {
   registerIpcHandler('longtermTask:unblock', async (_event, input: { subtaskId: string; note?: string }) => {
     try {
       const store = getLongTermTaskStore();
+      if (taskDecisionLinks.hasOpenTaskDecision(getStore().getDatabase(), input?.subtaskId)) return decisionRequired();
       const result = store.unblockSubtask(input?.subtaskId, 'owner', input?.note ?? '');
       if (result.ok) broadcastLongTermTaskUpdate([result.value?.taskId ?? ''], 'subtask_unblocked');
       return result;
@@ -25365,6 +25405,40 @@ registerIpcHandler('gigSquare:sendOrder', async (_event, params: {
   ipcMain.handle('remoteAccess:setControlPlaneOrigin', async (_event, payload: { origin?: string } = {}) => {
     if (isServerMode()) return { success: false, error: 'Unavailable in server mode.' };
     return ensureDesktopRemoteService().setControlPlaneOrigin(payload.origin ?? '');
+  });
+
+  // The desktop workbench owns this local, read-only view. No gateway route.
+  registerIpcHandler('activityCenter:read', async (event, request: { kind: string; sessionId?: string }) => {
+    try {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+        return { success: false, error: 'Unavailable outside the desktop workspace' };
+      }
+      const db = getStore().getDatabase();
+      if (request?.kind === 'log') {
+        getCoworkStore();
+        return { success: true, data: activityTranscript(db, request.sessionId ?? '') };
+      }
+      getStudioDecisionQueueStore();
+      getProactiveFollowUpStore();
+      getLongTermTaskStore();
+      getOrchestrationStore();
+      if (request?.kind === 'count') {
+        const pending = activityDecisionCount(db);
+        const processing = pending ? getStudioDecisionQueueStore().listOpen()
+          .filter(item => item.status === 'presenting' && decisionReplyState(db, item) === 'processing').length : 0;
+        return { success: true, processing, reminders: unreadReminderCount(db), data: pending };
+      }
+      if (request?.kind !== 'snapshot') return { success: false, error: 'Invalid activity request' };
+      getCoworkStore();
+      getScheduledTaskStore();
+      const zh = getPersistedAppLanguage() === 'zh';
+      const runner = coworkRunner;
+      const data = readActivity(db, app.getPath('userData'), zh,
+        runner ? sid => runner.isSessionActive(sid) : undefined);
+      return { success: true, data };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
   });
 
   registerIpcHandler('notification:list', async (_event, payload: {
