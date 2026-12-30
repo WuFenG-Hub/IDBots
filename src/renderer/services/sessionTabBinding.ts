@@ -3,6 +3,7 @@ import type {
   BotBrowserTabCommandResult,
   BotBrowserTabInfo,
 } from '../features/botBrowser/types';
+import { isStudioStageUri, selectedGenesisUri, type StudioStageHost } from '../features/botBrowser/studioStageHost';
 import type { CoworkSession, CoworkSessionSummary } from '../types/cowork';
 import { browserUrisMatch } from '../../main/shared/browserUriMatch';
 import {
@@ -16,17 +17,15 @@ import {
 } from './viewState';
 
 /**
- * Fixed tab roles per Studio session (owner ruling 2026-11-12): every
- * conversation owns at most two Bot Browser tabs —
- *   'stage'    the host-owned Live Stage (liquid-orb presence); never
- *              navigated, switched or closed by generic commands;
- *   'showcase' reports, MetaApp previews, deliverables and ordinary opens;
- *              its last committed URI is the persisted "last page".
- * Tab ids are runtime-only; persisted pages record the SHOWCASE page only.
+ * Studio's two projection destinations share an IPC vocabulary, not a tab
+ * strip. The host owns the stage frame. Only showcase pages live in Bot
+ * Browser and persist as the last page. Older shells without a stage host
+ * still use the original browser-backed projection path.
  */
 export type SessionTabRole = 'stage' | 'showcase';
 
 export interface SessionTabHost {
+  stage?: StudioStageHost;
   controlTabs(command: BotBrowserTabCommand): Promise<BotBrowserTabCommandResult>;
   getOpenSession(): CoworkSession | null;
   openSession(sessionId: string): Promise<CoworkSession | null>;
@@ -68,6 +67,7 @@ export interface SessionTabBinding {
    */
   prepareDraftIdentity(metabotId: number | null): Promise<void>;
   bindNewSession(sessionId: string): Promise<void>;
+  recoverStudioStage(sessionId: string): Promise<void>;
   revealSessionTab(sessionId: string, options?: RevealSessionTabOptions): Promise<void>;
   restoreLastSession(): Promise<void>;
   controlSessionTab(
@@ -109,7 +109,7 @@ const isBlank = (tab: BotBrowserTabInfo | null | undefined): boolean => !uriOf(t
 const isLiveStagePageUri = (uri: string | null | undefined): boolean => {
   const value = String(uri ?? '');
   if (!value) return false;
-  if (value.includes('/reports/live-stage-')) return true;
+  if (isStudioStageUri(value) || value.includes('/reports/live-stage-')) return true;
   return value.includes('/live-stage/') && /\/stage\.html(?:[?#]|$)/.test(value);
 };
 
@@ -130,7 +130,7 @@ const roleOf = (command: Pick<BotBrowserTabCommand, 'role'>): SessionTabRole =>
 
 const tabKey = (sessionId: string, role: SessionTabRole): string => `${sessionId}\u0000${role}`;
 
-type TabBinding = { sessionId: string; role: SessionTabRole; tabId: number };
+type TabBinding = { sessionId: string; role: SessionTabRole; tabId: number; projectedUri?: string };
 
 export function createSessionTabBinding(): SessionTabBinding {
   let host: SessionTabHost | null = null;
@@ -228,6 +228,8 @@ export function createSessionTabBinding(): SessionTabBinding {
     return null;
   };
 
+  const stageOwner = (sessionId: string) => ({ sessionId, botId: botIdOf(sessionId) });
+
   const ownerOfTab = (tabId: number): TabBinding | null => {
     for (const binding of sessionTabs.values()) {
       if (binding.tabId === tabId) return binding;
@@ -235,7 +237,7 @@ export function createSessionTabBinding(): SessionTabBinding {
     return null;
   };
 
-  const rememberTab = (sessionId: string, role: SessionTabRole, tabId: number): void => {
+  const rememberTab = (sessionId: string, role: SessionTabRole, tabId: number, projectedUri?: string): void => {
     const botId = role === 'stage' ? botIdOf(sessionId) : null;
     if (botId != null) {
       botStageTabs.set(botId, tabId);
@@ -255,7 +257,7 @@ export function createSessionTabBinding(): SessionTabBinding {
       sessionTabs.delete(key);
     }
     sessionTabs.delete(tabKey(sessionId, role));
-    sessionTabs.set(tabKey(sessionId, role), { sessionId, role, tabId });
+    sessionTabs.set(tabKey(sessionId, role), { sessionId, role, tabId, projectedUri });
     while (sessionTabs.size > MAX_BOUND_TABS) {
       const oldest = sessionTabs.keys().next();
       if (oldest.done) break;
@@ -292,6 +294,12 @@ export function createSessionTabBinding(): SessionTabBinding {
     return tab;
   };
 
+  // A browser tab ID is not permanent ownership. Going Back, typing a
+  // different address or reusing an ID after a reload returns it to the user.
+  const stillProjected = (binding: TabBinding, uri: string): boolean =>
+    !host?.stage || binding.role !== 'showcase'
+    || (binding.projectedUri ? browserUrisMatch(binding.projectedUri, uri) : !uri);
+
   const liveBoundTab = (
     sessionId: string,
     role: SessionTabRole,
@@ -300,7 +308,7 @@ export function createSessionTabBinding(): SessionTabBinding {
     const binding = sessionTabs.get(tabKey(sessionId, role));
     if (binding) {
       const tab = tabs.find((entry) => entry.id === binding.tabId) ?? null;
-      if (tab) return tab;
+      if (tab && stillProjected(binding, uriOf(tab))) return tab;
       sessionTabs.delete(tabKey(sessionId, role));
     }
     if (role === 'stage') {
@@ -327,7 +335,10 @@ export function createSessionTabBinding(): SessionTabBinding {
       } catch {
         return null;
       }
-    })();
+    })().then(uri => {
+      if (!uri) stageEntryUriPromise = null;
+      return uri;
+    });
     return stageEntryUriPromise;
   };
 
@@ -342,6 +353,7 @@ export function createSessionTabBinding(): SessionTabBinding {
     const owner = ownerOfTab(tab.id);
     if (owner && (owner.sessionId !== sessionId || owner.role !== role)) return false;
     if (isBlank(tab) || browserUrisMatch(uriOf(tab), uri)) return true;
+    if (host?.stage) return false;
     const lastPage = pageFor(sessionId);
     return browserUrisMatch(lastPage?.uri, uriOf(tab));
   };
@@ -382,6 +394,14 @@ export function createSessionTabBinding(): SessionTabBinding {
      */
     draftClaim?: boolean;
   }): Promise<BotBrowserTabCommandResult> => {
+    if (host?.stage) {
+      const owner = stageOwner(input.sessionId);
+      const current = host.getOpenSession();
+      const select = current?.id === input.sessionId
+        || (input.draftClaim === true && (!current || current.id.startsWith('optimistic-browser-')));
+      await host.stage.ensure(owner, input.uri, { select, activate: input.activate });
+      return host.stage.result(owner, input.action);
+    }
     const snapshot = await listTabs();
     if (!snapshot) throw new Error('Bot Browser tabs are not available.');
     const tabs = snapshot.tabs;
@@ -486,9 +506,13 @@ export function createSessionTabBinding(): SessionTabBinding {
     label?: string;
     hintTabId?: number;
     activate: boolean;
+    background?: boolean;
     matchByUri: boolean;
     draftClaim?: boolean;
   }): Promise<BotBrowserTabCommandResult> => {
+    if (host?.stage && input.role === 'showcase' && isLiveStagePageUri(input.uri)) {
+      throw new Error('Studio owns Live Stage. Choose a report or preview for the browser.');
+    }
     if (input.role === 'stage') {
       if (!input.uri?.trim()) throw new Error('The stage tab requires the stage entry URI.');
       return ensureStageTab({
@@ -549,7 +573,8 @@ export function createSessionTabBinding(): SessionTabBinding {
 
     let fallback = snapshot;
     if (target) {
-      rememberTab(input.sessionId, 'showcase', target.id);
+      // Record the destination before the browser emits navigation-committed.
+      rememberTab(input.sessionId, 'showcase', target.id, uri || uriOf(target));
       if (pendingDraftTabId === target.id) pendingDraftTabId = null;
       if (uri && !browserUrisMatch(uriOf(target), uri)) {
         const navigated = await controlTabs({
@@ -580,7 +605,7 @@ export function createSessionTabBinding(): SessionTabBinding {
       });
       const tabId = opened?.openedTabId ?? opened?.activeTab?.id ?? null;
       if (!opened || tabId == null) throw new Error('The session tab could not be opened.');
-      rememberTab(input.sessionId, 'showcase', tabId);
+      rememberTab(input.sessionId, 'showcase', tabId, uri);
       if (pendingDraftTabId === tabId) pendingDraftTabId = null;
       fallback = opened;
       target = opened.tabs.find((tab) => tab.id === tabId)
@@ -594,7 +619,12 @@ export function createSessionTabBinding(): SessionTabBinding {
     if (!target) throw new Error('The session tab could not be confirmed.');
     const committedUri = uri || uriOf(target);
     if (committedUri) rememberPage(input.sessionId, committedUri, titleOf(target));
-    if (input.activate) rememberActiveRole(input.sessionId, 'showcase');
+    if (input.activate) {
+      rememberActiveRole(input.sessionId, 'showcase');
+      // The report projector uses activate + background to select the ABC
+      // page for its receipt. Only a foreground request opens the workspace.
+      if (!input.background && host?.getOpenSession()?.id === input.sessionId) host.stage?.showBrowser();
+    }
     return finish(input.action, target.id, fallback);
   };
 
@@ -609,6 +639,21 @@ export function createSessionTabBinding(): SessionTabBinding {
     explicitMetabotId?: number | null,
     options?: RevealSessionTabOptions,
   ): Promise<number | null> => {
+    if (host?.stage) {
+      // A draft may change Bot while another request resolves. Deduplicate
+      // by owner in the host, not with one shared promise across identities.
+      return enqueue(async () => {
+        const uri = await stageEntryUri();
+        if (!uri || !host?.stage) return null;
+        const current = host.getOpenSession();
+        if (current && !current.id.startsWith('optimistic-browser-')) return null;
+        const frame = await host.stage.ensure({ botId: explicitMetabotId ?? current?.metabotId }, uri, {
+          select: true,
+          activate: !options?.preserveActiveInteractiveTab,
+        });
+        return frame.id;
+      }).catch(() => null);
+    }
     prepareDraftPromise ??= enqueue(async () => {
       try {
         const uri = await stageEntryUri();
@@ -722,7 +767,7 @@ export function createSessionTabBinding(): SessionTabBinding {
   const bindNewSession = (sessionId: string): Promise<void> => enqueue(async () => {
     try {
       const page = pageFor(sessionId);
-      if (page) {
+      if (page && !host?.stage) {
         await ensureSessionTab({
           sessionId,
           role: 'showcase',
@@ -744,7 +789,7 @@ export function createSessionTabBinding(): SessionTabBinding {
           role: 'stage',
           action: 'open-tab',
           uri: stageUri,
-          activate: true,
+          activate: host?.stage?.getSnapshot().mode !== 'browser',
           matchByUri: false,
           // bindNewSession only runs for a brand-new session: the pending
           // draft is adopted unconditionally (unowned, blank or on entry).
@@ -774,13 +819,18 @@ export function createSessionTabBinding(): SessionTabBinding {
     options?: { restoreLastActiveRole?: boolean; preserveActiveInteractiveTab?: boolean },
   ): Promise<void> => {
     ensurePagesLoaded();
-    const snapshot = await listTabs();
+    // The Twin must be able to appear even while the browser is unavailable.
+    const snapshot = host?.stage ? null : await listTabs();
     const tabs = snapshot?.tabs ?? [];
     const activeBefore = snapshot?.activeTab ?? tabs.find((tab) => tab.isActive) ?? null;
-    const keepCurrentInteractiveTab =
-      options?.preserveActiveInteractiveTab === true && isInteractiveNonProjectionTab(activeBefore);
-    const page = pageFor(sessionId);
-    const wantShowcaseActive = options?.restoreLastActiveRole === true
+    const studio = host?.stage?.getSnapshot();
+    const keepCurrentInteractiveTab = options?.preserveActiveInteractiveTab === true
+      && (studio ? studio.mode === 'browser' : isInteractiveNonProjectionTab(activeBefore));
+    // Submitting another turn reveals the same Studio. Do not silently
+    // reopen a closed report or claim a hand-opened copy of a previous URI.
+    const currentStage = studio?.sessionId === sessionId;
+    const page = currentStage && !options?.restoreLastActiveRole ? null : pageFor(sessionId);
+    const wantShowcaseActive = !host?.stage && options?.restoreLastActiveRole === true
       && page != null
       && sessionActiveRoles.get(sessionId) === 'showcase';
     // Reveal the session's bound stage tab (or open the persistent stage entry
@@ -796,7 +846,10 @@ export function createSessionTabBinding(): SessionTabBinding {
         rememberActiveRole(sessionId, 'stage');
       }
     } else {
-      const stageUri = await stageEntryUri();
+      // Genesis keeps sending patches to its original frame until main hands
+      // off to Live Stage. A chat submit only reveals the current session.
+      const welcome = currentStage ? selectedGenesisUri(studio) : undefined;
+      const stageUri = welcome ?? await stageEntryUri();
       if (stageUri) {
         stageAvailable = true;
         await ensureSessionTab({
@@ -827,6 +880,10 @@ export function createSessionTabBinding(): SessionTabBinding {
         });
       }
     }
+    if (host?.stage && stageAvailable && host.getOpenSession()?.id === sessionId) {
+      // Redeliver the scene before any slow/failed background report restore.
+      await window.electron?.studioLiveStage?.showSession?.(sessionId).catch(() => {});
+    }
     if (stageAvailable && page) {
       const afterStageTabs = (await listTabs())?.tabs ?? tabs;
       const showcaseTab = liveBoundTab(sessionId, 'showcase', afterStageTabs);
@@ -849,12 +906,28 @@ export function createSessionTabBinding(): SessionTabBinding {
         rememberActiveRole(sessionId, 'showcase');
       }
     }
+    if (host?.stage) return;
     try {
       await window.electron?.studioLiveStage?.showSession?.(sessionId);
     } catch {
       // Stage redelivery is best-effort; the tab itself is already revealed.
     }
   };
+
+  // A renderer remount can retain the chat store but lose the host frame.
+  // Rehydrate only that frame, never the last report or an old owner turn.
+  const recoverStudioStage = (sessionId: string): Promise<void> => enqueue(async () => {
+    const stage = host?.stage;
+    if (!stage || host?.getOpenSession()?.id !== sessionId || sessionId.startsWith('optimistic-browser-')) return;
+    const state = stage.getSnapshot();
+    if (!state.enabled || state.error || state.selectedId != null) return;
+    const uri = await stageEntryUri();
+    if (!uri || host?.stage !== stage || host.getOpenSession()?.id !== sessionId) return;
+    await stage.ensure(stageOwner(sessionId), uri, { select: true, activate: false });
+    if (host.getOpenSession()?.id === sessionId) await window.electron?.studioLiveStage?.showSession?.(sessionId);
+  }).catch(() => {
+    // The explicit retry remains available for a missing entry or failed IPC.
+  });
 
   const revealSessionTab = (sessionId: string, options?: RevealSessionTabOptions): Promise<void> => enqueue(async () => {
     try {
@@ -891,10 +964,13 @@ export function createSessionTabBinding(): SessionTabBinding {
     command: BotBrowserTabCommand & { sessionId: string },
   ): Promise<BotBrowserTabCommandResult> => {
     const role = roleOf(command);
+    if (role === 'stage' && host?.stage) return host.stage.result(stageOwner(command.sessionId), command.action);
     const snapshot = await listTabs();
     if (!snapshot) throw new Error('Bot Browser tabs are not available.');
     let sessionTab = liveBoundTab(command.sessionId, role, snapshot.tabs);
-    if (!sessionTab && role === 'showcase') {
+    // Background tab reads must be observational. Older shells inferred
+    // ownership by matching a saved URI, including pages opened by hand.
+    if (!host?.stage && !sessionTab && role === 'showcase') {
       const lastPage = pageFor(command.sessionId);
       if (lastPage) {
         sessionTab = snapshot.tabs.find((tab) => (
@@ -925,6 +1001,7 @@ export function createSessionTabBinding(): SessionTabBinding {
         uri: command.uri,
         label: command.label,
         hintTabId: command.tabId,
+        background: command.background,
         activate: command.action === 'open-tab' ? command.activate !== false : command.activate === true,
         matchByUri: command.action === 'open-tab',
         draftClaim: command.draftClaim === true,
@@ -942,10 +1019,17 @@ export function createSessionTabBinding(): SessionTabBinding {
         sessionTab: null,
       };
       if (open?.id !== command.sessionId) return empty;
+      if (role === 'stage' && host?.stage) {
+        // Activity and card updates must not cover a page the owner is
+        // reading. The permission overlay remains available in Browser.
+        if (!command.background) host.stage.showStage();
+        return host.stage.result(stageOwner(command.sessionId), command.action);
+      }
       const snapshot = await listTabs();
       if (!snapshot) throw new Error('Bot Browser tabs are not available.');
       const bound = liveBoundTab(command.sessionId, role, snapshot.tabs);
       if (!bound) return { ...snapshot, action: 'switch-tab', sessionTab: null };
+      if (role === 'showcase' && !command.background) host?.stage?.showBrowser();
       if (!bound.isActive) {
         const switched = await controlTabs({ action: 'switch-tab', tabId: bound.id });
         if (!switched) throw new Error(`Bot Browser tab ${bound.id} could not be activated.`);
@@ -955,12 +1039,16 @@ export function createSessionTabBinding(): SessionTabBinding {
       rememberActiveRole(command.sessionId, role);
       return { ...snapshot, action: 'switch-tab', sessionTab: bound };
     }
+    if (host?.stage && role === 'stage') return host.stage.frameInfo(command);
     const result = await controlTabs(command);
     if (!result) throw new Error(`Bot Browser command ${command.action} failed.`);
     return result;
   });
 
   const adoptCommittedActiveTab = (tabId: number, uri: string, title: string | null): void => {
+    // An independent Studio has no physical stage tab to guard this path.
+    // Only explicit showcase projections may claim a page for future writes.
+    if (host?.stage) return;
     globalThis.setTimeout(() => {
       void (async () => {
         if (ownerOfTab(tabId) || pendingDraftTabId === tabId) return;
@@ -1009,8 +1097,10 @@ export function createSessionTabBinding(): SessionTabBinding {
       const title = String(message.payload?.title ?? '').trim() || null;
       // Only showcase navigations persist a "last page"; stage navigations
       // (entry loads, heal re-projections) are host plumbing.
-      if (owner?.role === 'showcase') rememberPage(owner.sessionId, uri, title);
-      else if (!owner) adoptCommittedActiveTab(tabId, uri, title);
+      if (owner?.role === 'showcase') {
+        if (stillProjected(owner, uri)) rememberPage(owner.sessionId, uri, title);
+        else sessionTabs.delete(tabKey(owner.sessionId, owner.role));
+      } else if (!owner) adoptCommittedActiveTab(tabId, uri, title);
       return;
     }
     if (!owner || owner.role !== 'showcase') return;
@@ -1030,6 +1120,7 @@ export function createSessionTabBinding(): SessionTabBinding {
     prepareDraftTab,
     prepareDraftIdentity,
     bindNewSession,
+    recoverStudioStage,
     revealSessionTab,
     restoreLastSession,
     controlSessionTab,

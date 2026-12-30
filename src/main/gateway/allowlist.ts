@@ -120,6 +120,7 @@ const COWORK_INVOKE: Record<string, AllowlistEntry> = {
   // v1.0.0 — denied by default-deny pending a change request.
   'activityCenter:read': { tier: 'N', note: 'Desktop-only process details and local logs.' },
   'longtermTask:eventPage': { tier: 'N', note: 'Desktop-only task history browser.' },
+  'cowork:studio:getChatHistory': { tier: 'N', note: 'Private desktop Twin history. No gateway access.' },
   'cowork:studio:openDelegations': { tier: 'N', note: 'Studio panel worker-status row; desktop-only surface, not in `02` v1.0.0 — denied by default-deny pending a change request.' },
 };
 
