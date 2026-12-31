@@ -1,4 +1,5 @@
 import { decisionHeadline } from '../../../shared/decisionPresentation';
+import { deliveryIssueLabel } from '../../../shared/deliveryIssue';
 import { coworkSurface } from '../../../shared/coworkSurface';
 export { decisionExcerpt } from '../../../shared/decisionPresentation';
 import type { ActivityDecision, ActivityDigest, ActivityProcess, ActivitySnapshot, CenterMode } from '../../types/activityCenter';
@@ -193,7 +194,7 @@ export function taskSummary(p: ActivityProcess, zh: boolean): string {
   const t = (en: string, cn: string) => zh ? cn : en;
   const stats = collaborationStats(p);
   if (p.state === 'done') {
-    if (p.deliveryUnavailable) return t('Accepted file changed or unavailable', '验收原件已变更或无法读取');
+    if (p.deliveryUnavailable) return deliveryIssueLabel(p.deliveryIssue, zh);
     const result = primaryReportFor(p);
     const title = result?.path.split(/[\\/]/).pop();
     if (title && localDeliveryFor(p)) return t('Accepted by Twin · ', 'Twin 自主验收 · ') + title;
@@ -303,8 +304,11 @@ export function quoteForStudio(p: ActivityProcess, decision?: ActivityDecision, 
     : standalone ? ''
     : p.briefing?.markdown.replace(/\[([^\]\n]+)\]\(idbots:\/\/process\/[^)\n]+\)/g,'$1') || taskSummary(p,zh) || p.reason;
   const historical = file && p.reports.find(f => f.path === file)?.source === 'pastDecision';
-  return [p.title, '[' + p.id + ']', active && '[' + active.id + ']',
-    active && (active.question || active.title),
+  // Both the composer and the sent excerpt display the first line. Keep the
+  // routing markers on their own lines and the full request in decisionContext.
+  const heading = active ? decisionHeadline(active.question || '', active.title || p.title, zh) : p.title;
+  return [heading, '[' + p.id + ']', active && '[' + active.id + ']',
+    active && p.title !== heading && p.title,
     active?.targets?.map(x => '[task:' + x.taskId + '] [' + x.stepId + ']').join(' '),
     active && choiceReference(active,zh),
     report, historical && (zh ? '历史材料，相关决定已处理' : 'Historical material, decision already handled'),
