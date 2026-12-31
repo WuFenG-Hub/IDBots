@@ -942,6 +942,7 @@ interface TaskCommTrendRow {
 }
 
 interface CoworkPermissionRequest {
+  permissionSurface?: import('../../shared/coworkSurface').CoworkSurface;
   sessionId: string;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -1612,6 +1613,7 @@ interface IElectronAPI {
     listPendingPermissions: () => Promise<{
       success: boolean;
       permissions?: Array<{
+        permissionSurface?: import('../../shared/coworkSurface').CoworkSurface;
         sessionId: string;
         requestId: string;
         toolName: string;
